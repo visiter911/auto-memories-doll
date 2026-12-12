@@ -1,0 +1,32 @@
+# dsh-auto-memories-doll —— mnemon × DSH 自动记忆（召回 + 压缩边界写回）
+#
+# 它与 dsh-mnemon 是**互补**关系，不能同时开两套召回：
+#   - dsh-mnemon 负责「写」：运行时记忆、项目档案、记忆空间、工具与界面；
+#   - 本层负责「写回」：对话被压缩时，把被压掉的那段提炼成一条记忆，
+#     以 estimated 生命周期写进 mnemon（省一次嵌入调用，下次提问时 mnemon 重嵌）。
+#
+# 所以默认 recall.enabled = false：谁读数由 dsh-mnemon 决定，避免双份召回。
+# 若你后来卸掉 dsh-mnemon、又想保留「每轮自动带相关记忆」，把它改回 true。
+#
+# ── 已知不匹配（2026-12-13）：本层读的是 ~/.mnemon/data/default/mnemon.db，
+#    dsh-mnemon 的记忆空间也在那里；但本层 embedding.model 是 qwen3-embedding-0.6b，
+#    而 mnemon CLI 的默认嵌入模型是 nomic-embed-text——两者都 1024 维、都能跑，
+#    余弦分数却不可比。启用召回前必须先让两边用同一个模型（或让 mnemon 重嵌）。
+#    写回路径不受影响（估算模式不写向量）。
+
+- insert:
+    - id: memory-fusion
+      name: dsh-auto-memories-doll
+      config:
+        recall:
+          enabled: false
+        digests:
+          enabled: true
+          provider: llm-router
+          model: deepseek-v4.1-flash-eco
+          cooldownMs: 60000
+          boundary:
+            ratio: 0.55
+            minDropChars: 8000
+        classifier:
+          enabled: false

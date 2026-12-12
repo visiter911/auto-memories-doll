@@ -1,0 +1,53 @@
+{
+  "name": "dsh-auto-memories-doll",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "description": "mnemon × DSH 自动记忆：向量门控召回 + 压缩边界估算记忆写回",
+  "keywords": [
+    "deepseek-harness",
+    "deepseek-harness-plugin",
+    "dsh-plugin",
+    "agent-memory",
+    "long-term-memory",
+    "mnemon",
+    "auto-memory"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/visiter911/auto-memories-doll.git"
+  },
+  "homepage": "https://github.com/visiter911/auto-memories-doll#readme",
+  "bugs": {
+    "url": "https://github.com/visiter911/auto-memories-doll/issues"
+  },
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "gate.js",
+    "store.js",
+    "digest.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "test.mjs"
+  ],
+  "scripts": {
+    "test": "node test.mjs",
+    "test:e2e": "node e2e.mjs && node e2e-digest.mjs"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
