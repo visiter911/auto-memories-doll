@@ -14,7 +14,8 @@ import {
   oneLine,
 } from './gate.js'
 import { isCompactionBoundary, messagesChars, parseDigestOutput, transcriptFor } from './digest.js'
-import { resolveConfig, residentOverlap, isSubagentSession, delegationDepthOf, DEFAULT_CONFIG } from './index.js'
+import { resolveConfig, resolveSieve, residentOverlap, isSubagentSession, delegationDepthOf, DEFAULT_CONFIG } from './index.js'
+import { N_OF_M, sieve, sieveCandidates, selectFromSieve } from './sieve.js'
 import { dbPath, stripClaim, parseRecallText, extractJson } from './store.js'
 
 const config = normalizeConfig({ threshold: 0.5, maxItems: 2, excerptChars: 40, maxChars: 200 })
@@ -204,6 +205,106 @@ test('dbPath 默认布局', () => {
   const p = dbPath({})
   assert.match(p, /\.mnemon[\\/]data[\\/]default[\\/]mnemon\.db$/)
   assert.match(dbPath({ dbPath: 'C:\\tmp\\x.db' }), /x\.db$/)
+})
+
+
+test('sieve：单一 threshold 视作单阈值（0.7）', () => {
+  const s = resolveSieve({ threshold: 0.7 })
+  assert.equal(s.scoreThreshold, 0.7)
+  assert.equal(s.injectThreshold, 0.7)
+  assert.equal(s.minHit, 1)
+  assert.equal(s.num, 7)
+  assert.equal(s.den, 10)
+})
+
+test('sieve：N-of-M 组合默认 7/10 + 至少 1 条 ≥0.7，注入线 0.5', () => {
+  const s = resolveSieve({})
+  assert.equal(s.scoreThreshold, 0.7)
+  assert.equal(s.injectThreshold, 0.5)
+  assert.equal(s.minHit, 1)
+  assert.equal(s.hitDen, 1)
+})
+
+test('sieve：候选集合按 num/den 取前 N 条', () => {
+  const ranked = Array.from({ length: 100 }, (_, i) => ({ id: 'm' + i, score: 1 - i / 100, text: 't' + i }))
+  const c = sieveCandidates(ranked, { num: 7, den: 10 })
+  assert.equal(c.length, 70)
+  const small = sieveCandidates(ranked.slice(0, 10), { num: 7, den: 10 })
+  assert.equal(small.length, 7)
+})
+
+test('sieve：入场线 0.7 挡住只有低分的情况，通过后仍按注入线 0.5 挑条', () => {
+  const ranked = [
+    { id: 'a', score: 0.66, text: 'a' },
+    { id: 'b', score: 0.60, text: 'b' },
+    { id: 'c', score: 0.41, text: 'c' },
+  ]
+  const s = resolveSieve({})
+  const decision = sieve(ranked, s)
+  assert.equal(decision.admitted, false)
+  assert.equal(decision.hits, 0)
+  assert.equal(decision.reason, 'not-enough-hits')
+
+  const ranked2 = [
+    { id: 'a', score: 0.83, text: 'a' },
+    { id: 'b', score: 0.66, text: 'b' },
+    { id: 'c', score: 0.52, text: 'c' },
+    { id: 'd', score: 0.44, text: 'd' },
+  ]
+  const d2 = sieve(ranked2, s)
+  assert.equal(d2.admitted, true)
+  assert.equal(d2.hits, 1)
+  const items = selectFromSieve(d2, ranked2, { maxItems: 3, injectThreshold: s.injectThreshold, maxChars: 1400, excerptChars: 320, residentOverlap: 0.6 })
+  assert.deepEqual(items.map((i) => i.id), ['a', 'b', 'c'], '0.5 注入线会把 0.66 和 0.52 都带上')
+})
+
+test('sieve：minHit 提高后需要多条过 0.7 才触发', () => {
+  const ranked = [
+    { id: 'a', score: 0.81, text: 'a' },
+    { id: 'b', score: 0.70, text: 'b' },
+    { id: 'c', score: 0.62, text: 'c' },
+  ]
+  // 满窗 7 条（num=7/den=10，候选 10 条）；minHit=2 → 需要 ceil(7*2/7)=2 条 ≥0.7
+  const ten = Array.from({ length: 10 }, (_, i) => ({ id: 'm' + i, score: 0.9 - i * 0.05, text: 't' + i }))
+  assert.equal(sieve(ten, resolveSieve({ minHit: 2 })).admitted, true, '前 7 条里 2 条 ≥0.7')
+  const tenOne = ten.map((r, i) => ({ ...r, score: i === 0 ? 0.9 : 0.5 }))
+  assert.equal(sieve(tenOne, resolveSieve({ minHit: 2 })).admitted, false, '只有 1 条 ≥0.7 不够')
+  // 默认 minHit=1：任一条 ≥0.7 即放行
+  assert.equal(sieve(tenOne, resolveSieve({})).admitted, true)
+})
+
+test('sieve：maxItems 生效，且按原顺序返回', () => {
+  const ranked = [
+    { id: 'a', score: 0.9, text: 'a' },
+    { id: 'b', score: 0.8, text: 'b' },
+    { id: 'c', score: 0.7, text: 'c' },
+  ]
+  const d = sieve(ranked, resolveSieve({ threshold: 0.5 }))
+  const items = selectFromSieve(d, ranked, { maxItems: 2, injectThreshold: 0.5, maxChars: 1000, excerptChars: 100, residentOverlap: 0.6 })
+  assert.equal(items.length, 2)
+  assert.deepEqual(items.map((i) => i.id), ['a', 'b'])
+})
+
+test('sieve：与常驻记忆重叠的候选被跳过', () => {
+  const ranked = [
+    { id: 'a', score: 0.9, text: '使用 Windows 与 PowerShell 7，偏好简洁回答。' },
+    { id: 'b', score: 0.8, text: 'mnemon 的 embedding 模型必须与库内向量严格一致，否则余弦分数不可比。' },
+  ]
+  // 直接给 N_OF_M 的形状（num=7/den=10 时小数组会被裁成 1 条，这里显式给全窗口）
+  const gateCfg = { ...N_OF_M, num: 7, den: 10, minHit: 1, scoreThreshold: 0.5, injectThreshold: 0.5, residentOverlap: 0.3 }
+  gateCfg.num = ranked.length
+  gateCfg.den = ranked.length
+  const d = sieve(ranked, gateCfg)
+  const items = selectFromSieve(
+    d,
+    ranked,
+    // maxChars 给足够大：过滤 a 后，b 的摘要长度不受 maxChars 影响
+    { maxItems: 3, injectThreshold: 0.5, maxChars: 2000, excerptChars: 300, residentOverlap: 0.3 },
+    new Set(),
+    '使用 Windows 与 PowerShell 7，偏好简洁回答。',
+  )
+  // 2 条候选都 ≥0.5 可注入，a 与常驻记忆完全重叠（overlap=1.0）被剔除，只剩 b
+  assert.deepEqual(items.map((i) => i.id), ['b'], 'a 与常驻记忆重叠，被剔除')
 })
 
 console.log('gate/digest 单元测试完成')

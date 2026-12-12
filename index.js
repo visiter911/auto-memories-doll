@@ -26,7 +26,6 @@ import {
   normalizeConfig as gateConfig,
   userTextOfMessages,
   isFollowUp,
-  gate,
   rank,
   lexicalRank,
   formatInjection,
@@ -46,6 +45,7 @@ import {
   transcriptFor,
   digestTranscript,
 } from './digest.js'
+import { N_OF_M, sieve, selectFromSieve, residentOverlapOf } from './sieve.js'
 
 export const name = 'dsh-auto-memories-doll'
 export const inject = ['llm', 'tools']
@@ -75,6 +75,11 @@ export const memoryPlugin = {
 export const DEFAULT_CONFIG = {
   recall: {
     ...gateConfig({}),
+    /**
+     * N-of-M 门：默认取前 7/10 条，其中至少 1 条 ≥ 0.7 才触发注入，
+     * 注入内容用 0.5 注入线。只写一个阈值时等价于 minHit=非0 且两线都等于它。
+     */
+    sieve: { ...N_OF_M },
     /** 与常驻记忆（MEMORY.md/USER.md 之类）重叠的条目不再注入 */
     residentDedupe: true,
     /** 向量不可用时交给 mnemon 自己的检索 */
@@ -95,6 +100,32 @@ export const DEFAULT_CONFIG = {
     boundary: { ratio: 0.55, minDropChars: 8000 },
   },
   classifier: { enabled: false, instanceId: 'mnemon-fusion' },
+}
+
+/**
+ * N-of-M 门配置。只给一个 threshold 时按「单一阈值」处理：
+ * 两线等同，minHit=1 —— 也就是原来的行为，便于按需调 0.5/0.6/0.7。
+ */
+export function resolveSieve(input) {
+  const raw = asObject(input)
+  const single = raw.threshold
+  const hasSingle = single !== undefined && single !== null
+  const scoreThreshold = hasSingle
+    ? Number(single)
+    : raw.scoreThreshold === undefined ? N_OF_M.scoreThreshold : Number(raw.scoreThreshold)
+  const injectThreshold = hasSingle
+    ? Number(single)
+    : raw.injectThreshold === undefined ? N_OF_M.injectThreshold : Number(raw.injectThreshold)
+  const clamp = (v, fallback) => (Number.isFinite(v) && v >= 0 && v <= 1 ? v : fallback)
+  return {
+    num: toInt(raw.num, N_OF_M.num, { min: 1, max: 100 }),
+    den: toInt(raw.den, N_OF_M.den, { min: 1, max: 100 }),
+    minHit: toInt(raw.minHit, hasSingle ? 1 : N_OF_M.minHit, { min: 1, max: 100 }),
+    hitDen: toInt(raw.hitDen, N_OF_M.hitDen, { min: 1, max: 100 }),
+    scoreThreshold: clamp(scoreThreshold, N_OF_M.scoreThreshold),
+    injectThreshold: clamp(injectThreshold, N_OF_M.injectThreshold),
+    residentOverlap: clamp(raw.residentOverlap, N_OF_M.residentOverlap),
+  }
 }
 
 function asObject(value) {
@@ -125,6 +156,7 @@ export function resolveConfig(raw = {}) {
     dbPath: String(recallRaw.dbPath || '').trim(),
     cliPath: String(recallRaw.cliPath || '').trim(),
     embedModel: String(recallRaw.embedModel || '').trim(),
+    sieve: resolveSieve(recallRaw.sieve),
   }
 
   const digests = {
@@ -413,28 +445,37 @@ export function apply(ctx, rawConfig = {}) {
     }
     if (!ranked || !ranked.length) return null
 
-    const effective =
+    // 词法兜底的分数量纲与余弦不同，沿用词法自己的门槛
+    const sieveConfig =
       rankedSource === 'lexical'
-        ? { ...config.recall, threshold: config.recall.lexical.threshold, maxItems: config.recall.lexical.maxItems }
-        : config.recall
-    const decision = gate(effective, ranked, exclude)
-    if (!decision.items.length) {
+        ? { ...config.recall.sieve, scoreThreshold: config.recall.lexical.threshold, injectThreshold: config.recall.lexical.threshold, num: config.recall.sieve.num, den: config.recall.sieve.den }
+        : config.recall.sieve
+    const maxItems =
+      rankedSource === 'lexical' ? config.recall.lexical.maxItems : config.recall.maxItems
+    const decision = sieve(ranked, sieveConfig)
+    if (!decision.admitted) {
       state.stats.skipped += 1
+      state.stats.lastSieve = { reason: decision.reason, hits: decision.hits, needed: decision.needed, size: decision.size, top1: decision.top1 }
+      if (typeof logger.debug === 'function') {
+        logger.debug('[auto-memories-doll] 不注入：' + decision.reason + '（' + decision.hits + '/' + decision.needed + ' 条 ≥ ' + sieveConfig.scoreThreshold + '，候选 ' + decision.size + ' 条，top1=' + decision.top1.toFixed(3) + '）')
+      }
       return null
     }
 
-    // 与常驻记忆重叠的条目剔除：它已经在系统提示里了
-    let items = decision.items
-    if (config.recall.residentDedupe) {
-      const resident = currentResident()
-      if (resident) {
-        items = items.filter((item) => {
-          const overlap = residentOverlap(item.excerpt, resident)
-          if (overlap >= RESIDENT_DUP) state.stats.residentDup += 1
-          return overlap < RESIDENT_DUP
-        })
-      }
+    const resident = config.recall.residentDedupe ? currentResident() : ''
+    const items = selectFromSieve(decision, ranked, {
+      maxItems,
+      injectThreshold: sieveConfig.injectThreshold,
+      maxChars: config.recall.maxChars,
+      excerptChars: config.recall.excerptChars,
+      residentOverlap: sieveConfig.residentOverlap,
+    }, exclude, resident)
+    for (const item of decision.candidates) {
+      if (item.score < sieveConfig.injectThreshold) continue
+      if (exclude.has(item.id)) continue
+      if (resident && residentOverlap(item.text, resident) >= sieveConfig.residentOverlap) state.stats.residentDup += 1
     }
+    state.stats.lastSieve = { reason: 'admitted', hits: decision.hits, needed: decision.needed, size: decision.size, top1: decision.top1, injected: items.length }
     if (!items.length) {
       state.stats.skipped += 1
       return null
